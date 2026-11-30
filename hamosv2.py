@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-von Hamos 2D RXES Map Generator (with Curvature Correction & Energy Transfer)
-===========================================================================
+von Hamos 2D RXES Map Generator (with Curvature Correction, SPEC Flat-Field & Energy Transfer)
+==============================================================================================
 
 Creates a 2D incident-energy versus emission-energy or energy-transfer map from:
 
@@ -9,7 +9,10 @@ Creates a 2D incident-energy versus emission-energy or energy-transfer map from:
     2. One Lambda TIFF image at each SPEC scan point
     3. Optional Reference TIFF image to calibrate and straighten the
        2D sagittal Bragg curvature ("smile") along the x-axis before
-       summing over x.
+       summing over x (remembered in memory for quick refitting).
+    4. Optional SPEC scan for 1D Flat-Field calibration (KohzuE vs. roi2)
+       with optional polynomial smoothing to correct for non-uniform
+       analyzer efficiency along the emission axis.
 """
 
 import os
@@ -51,6 +54,184 @@ def axis_edges(centers):
     edges[-1] = centers[-1] + (centers[-1] - centers[-2])
 
     return edges
+
+
+# =============================================================================
+# 1D Flat-Field Loading (from SPEC), Smoothing & Correction
+# =============================================================================
+
+def parse_spec_flatfield_scan(spec_filepath, scan_number):
+    """
+    Read a 1D flat-field scan from a SPEC file.
+    Uses 'KohzuE' as emission energy and 'roi2' as intensity.
+    Auto-detects keV vs. eV.
+    """
+    if not os.path.isfile(spec_filepath):
+        raise FileNotFoundError(f"SPEC file not found:\n{spec_filepath}")
+
+    with open(spec_filepath, "r", errors="replace") as file:
+        lines = file.readlines()
+
+    scan_header_pattern = re.compile(r"^#S\s*(\d+)\b")
+    scan_start = None
+
+    for index, line in enumerate(lines):
+        match = scan_header_pattern.match(line)
+        if match and int(match.group(1)) == scan_number:
+            scan_start = index
+            break
+
+    if scan_start is None:
+        raise ValueError(f"Flat-field SPEC scan #{scan_number} was not found.")
+
+    scan_lines = []
+    for index in range(scan_start, len(lines)):
+        if index > scan_start and scan_header_pattern.match(lines[index]):
+            break
+        scan_lines.append(lines[index])
+
+    column_labels = None
+    label_line_index = None
+    for index, line in enumerate(scan_lines):
+        if line.startswith("#L "):
+            column_labels = line[3:].strip().split()
+            label_line_index = index
+            break
+
+    if column_labels is None:
+        raise ValueError(
+            f"No #L data-column line was found in flat-field SPEC scan #{scan_number}."
+        )
+
+    lower_map = {
+        label.lower(): (idx, label)
+        for idx, label in enumerate(column_labels)
+    }
+
+    if "kohzue" not in lower_map:
+        raise ValueError(
+            f"Flat-field SPEC scan #{scan_number} does not contain a 'KohzuE' column."
+        )
+
+    if "roi2" not in lower_map:
+        raise ValueError(
+            f"Flat-field SPEC scan #{scan_number} does not contain an 'roi2' column."
+        )
+
+    energy_index, energy_col = lower_map["kohzue"]
+    roi2_index, roi2_col = lower_map["roi2"]
+
+    energies = []
+    intensities = []
+
+    for line in scan_lines[label_line_index + 1:]:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+
+        fields = line.split()
+        if len(fields) <= max(energy_index, roi2_index):
+            continue
+
+        try:
+            e_val = float(fields[energy_index])
+            i_val = float(fields[roi2_index])
+        except ValueError:
+            continue
+
+        if np.isfinite(e_val) and np.isfinite(i_val):
+            energies.append(e_val)
+            intensities.append(i_val)
+
+    if len(energies) < 2:
+        raise ValueError(
+            f"Not enough numeric points found in flat-field SPEC scan #{scan_number}."
+        )
+
+    energies = np.asarray(energies, dtype=float)
+    intensities = np.asarray(intensities, dtype=float)
+
+    order = np.argsort(energies)
+    energies = energies[order]
+    intensities = intensities[order]
+
+    # Auto-detect keV vs eV
+    if np.median(energies) < 200.0:
+        energies_eV = energies * 1000.0
+        detected_unit = "keV (converted to eV)"
+    else:
+        energies_eV = energies
+        detected_unit = "eV"
+
+    return energies_eV, intensities, detected_unit, energy_col, roi2_col
+
+
+def evaluate_flatfield_profile(target_energy_eV, ff_energy_eV, ff_intensity, poly_degree=3):
+    """
+    Evaluate the 1D flat-field profile on `target_energy_eV`.
+    If `poly_degree <= 0`, uses piecewise linear interpolation.
+    If `poly_degree > 0`, fits a polynomial (using centered/scaled energy for
+    numerical stability) to smooth out counting noise.
+    """
+    poly_degree = int(poly_degree)
+    if poly_degree <= 0:
+        return np.interp(target_energy_eV, ff_energy_eV, ff_intensity)
+
+    if len(ff_energy_eV) <= poly_degree:
+        raise ValueError(
+            f"Flat-field scan has only {len(ff_energy_eV)} points, "
+            f"which is not enough for a degree-{poly_degree} polynomial fit."
+        )
+
+    e_center = 0.5 * (ff_energy_eV.min() + ff_energy_eV.max())
+    e_scale = max(0.5 * (ff_energy_eV.max() - ff_energy_eV.min()), 1e-9)
+
+    x_fit = (ff_energy_eV - e_center) / e_scale
+    coeffs = np.polyfit(x_fit, ff_intensity, deg=poly_degree)
+
+    # Clamp target energies to the measured flat-field range to avoid runaway extrapolation
+    clamped_target = np.clip(target_energy_eV, ff_energy_eV.min(), ff_energy_eV.max())
+    x_eval = (clamped_target - e_center) / e_scale
+    return np.polyval(coeffs, x_eval)
+
+
+def apply_flatfield_correction(
+    hamos_map,
+    emission_axis_eV,
+    ff_energy_eV,
+    ff_intensity,
+    poly_degree=3,
+):
+    """
+    Evaluate the 1D flat-field profile (smoothed or interpolated) onto
+    `emission_axis_eV`, normalize it to its mean over the map's emission range
+    (preserving pseudo-CPS scale), and divide each spectrum in `hamos_map`.
+    """
+    if emission_axis_eV.max() < ff_energy_eV.min() or emission_axis_eV.min() > ff_energy_eV.max():
+        raise ValueError(
+            f"Flat-field energy range [{ff_energy_eV.min():.2f}, {ff_energy_eV.max():.2f}] eV "
+            f"does not overlap with map emission energy range "
+            f"[{emission_axis_eV.min():.2f}, {emission_axis_eV.max():.2f}] eV."
+        )
+
+    ff_eval = evaluate_flatfield_profile(
+        target_energy_eV=emission_axis_eV,
+        ff_energy_eV=ff_energy_eV,
+        ff_intensity=ff_intensity,
+        poly_degree=poly_degree,
+    )
+
+    if np.any(ff_eval <= 0):
+        raise ValueError(
+            "Evaluated flat-field intensity contains zero or negative values "
+            "within the map emission energy range. Try a lower polynomial degree."
+        )
+
+    ff_mean = float(np.mean(ff_eval))
+    ff_norm = ff_eval / ff_mean
+
+    corrected_map = hamos_map / ff_norm[np.newaxis, :]
+    return corrected_map, ff_norm
 
 
 # =============================================================================
@@ -511,18 +692,23 @@ class Hamos2DMapGUI:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("von Hamos 2D RXES Map Generator (with Energy Transfer & Reversed Emission Axis)")
-        self.root.geometry("1550x1010")
-        self.root.minsize(1200, 840)
+        self.root.title("von Hamos 2D RXES Map Generator (Curvature, Flat-Field & Energy Transfer)")
+        self.root.geometry("1550x1060")
+        self.root.minsize(1200, 860)
 
         self.spec_file_path = None
         self.spec_basename = None
         self.tiff_folder_path = None
-        self.ref_tiff_path = None
 
+        self.ref_tiff_path = None
+        self.ref_image = None
         self.dy_per_col = None
         self.poly_coeffs = None
         self.x_ref_curve = None
+
+        self.flatfield_scan_number = None
+        self.ff_energy_eV = None
+        self.ff_intensity = None
 
         self.hamos_map = None
         self.incident_axis_eV = None
@@ -547,22 +733,24 @@ class Hamos2DMapGUI:
         self.entries = {}
 
         params = [
-            ("Scan number", "23"),
-            ("Eb (keV)", "9.685"),
-            ("Reference pixel Pr (dispersive y)", "152"),
-            ("Reference emission energy Eref (keV)", "9.685"),
-            ("Pixel size Ps (mm/pixel)", "0.024013"),
-            ("Source-analyzer distance RC (mm)", "2000.0"),
-            ("Analyzer width Ds (mm, 0=full axis)", "1.3"),
-            ("Non-dispersive ROI low pixel (x)", "50"),
+            ("Scan number", "11"),
+            ("Flat-field SPEC scan number", "8"),
+            ("Flat-field poly degree (0=raw interp)", "3"),
+            ("Eb (keV)", "8.2"),
+            ("Reference pixel Pr (dispersive y)", "132"),
+            ("Reference emission energy Eref (keV)", "8.261"),
+            ("Pixel size Ps (mm/pixel)", "0.055"),
+            ("Source-analyzer distance RC (mm)", "230.0"),
+            ("Analyzer width Ds (mm, 0=full axis)", "5"),
+            ("Non-dispersive ROI low pixel (x)", "30"),
             ("Non-dispersive ROI high pixel (x)", "450"),
             ("Exclude bad pixel low (x)", "254"),
             ("Exclude bad pixel high (x)", "261"),
             ("Dispersive axis: 1=y (vert), 0=x (horiz)", "1"),
-            ("Counting time per image (s)", "30.0"),
-            ("Curve fit y low pixel", "170"),
-            ("Curve fit y high pixel", "235"),
-            ("Curve fit x bin width (pixels)", "8"),
+            ("Counting time per image (s)", "1.0"),
+            ("Curve fit y low pixel", "50"),
+            ("Curve fit y high pixel", "205"),
+            ("Curve fit x bin width (pixels)", "4"),
             ("Curve polynomial degree (1 or 2)", "2"),
         ]
 
@@ -572,7 +760,7 @@ class Hamos2DMapGUI:
                 column=0,
                 sticky="w",
                 padx=(0, 8),
-                pady=2,
+                pady=1,
             )
 
             entry = ttk.Entry(ctrl, width=18)
@@ -581,7 +769,7 @@ class Hamos2DMapGUI:
                 row=row,
                 column=1,
                 sticky="ew",
-                pady=2,
+                pady=1,
             )
 
             self.entries[label] = entry
@@ -598,7 +786,22 @@ class Hamos2DMapGUI:
             column=0,
             columnspan=2,
             sticky="w",
-            pady=(4, 2),
+            pady=(4, 1),
+        )
+
+        row += 1
+
+        self.use_flatfield_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            ctrl,
+            text="Apply 1D flat-field efficiency correction",
+            variable=self.use_flatfield_var,
+        ).grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(1, 2),
         )
 
         row += 1
@@ -735,6 +938,7 @@ class Hamos2DMapGUI:
         self.spec_var = tk.StringVar(value="SPEC: not loaded")
         self.tiff_var = tk.StringVar(value="TIFF folder: not loaded")
         self.curve_var = tk.StringVar(value="Curvature calibration: none")
+        self.ff_var = tk.StringVar(value="Flat-field SPEC scan: none")
 
         ttk.Label(
             ctrl,
@@ -758,6 +962,15 @@ class Hamos2DMapGUI:
             ctrl,
             textvariable=self.curve_var,
             foreground="purple",
+            wraplength=360,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+
+        row += 1
+
+        ttk.Label(
+            ctrl,
+            textvariable=self.ff_var,
+            foreground="darkorange",
             wraplength=360,
         ).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
 
@@ -789,15 +1002,27 @@ class Hamos2DMapGUI:
 
         ttk.Button(
             button_frame,
-            text="3. Load Reference TIFF & Fit Curve",
-            command=self._calibrate_from_reference_tiff,
-        ).grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
+            text="3a. Load Ref TIFF & Fit",
+            command=self._load_and_calibrate_reference_tiff,
+        ).grid(row=1, column=0, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="Refit Curve (Same TIFF)",
+            command=self._refit_reference_tiff,
+        ).grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="3b. Load / Fit Flat-Field",
+            command=self._load_flatfield_from_spec,
+        ).grid(row=2, column=0, sticky="ew", padx=2, pady=2)
 
         ttk.Button(
             button_frame,
             text="Auto-Fill from SPEC #XB",
             command=self._autofill_from_spec,
-        ).grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
+        ).grid(row=2, column=1, sticky="ew", padx=2, pady=2)
 
         ttk.Button(
             button_frame,
@@ -841,7 +1066,7 @@ class Hamos2DMapGUI:
 
         row += 1
 
-        self.logbox = tk.Text(ctrl, width=48, height=10)
+        self.logbox = tk.Text(ctrl, width=48, height=7)
         self.logbox.grid(
             row=row,
             column=0,
@@ -912,7 +1137,7 @@ class Hamos2DMapGUI:
         return int(float(text))
 
     # -------------------------------------------------------------------------
-    # Load SPEC, TIFF folder, and Reference TIFF for Curvature Calibration
+    # Load SPEC, TIFF folder, Reference TIFF, and SPEC Flat-Field Scan
     # -------------------------------------------------------------------------
 
     def _load_spec(self):
@@ -967,8 +1192,94 @@ class Hamos2DMapGUI:
         self.tiff_var.set(f"TIFF folder: {folder} ({n_tiff} TIFFs)")
         self.log(f"TIFF folder loaded: {folder} ({n_tiff} files)")
 
-    def _calibrate_from_reference_tiff(self):
-        initial_dir = self.tiff_folder_path if self.tiff_folder_path else None
+    def _load_flatfield_from_spec(self, show_plot=True):
+        if self.spec_file_path is None:
+            messagebox.showwarning("No SPEC File", "Load a SPEC file first.")
+            return False
+
+        try:
+            ff_scan = self.get_optional_int("Flat-field SPEC scan number")
+            if ff_scan is None:
+                raise ValueError("Enter a Flat-field SPEC scan number first.")
+
+            ff_poly_deg = self.get_int("Flat-field poly degree (0=raw interp)")
+            if ff_poly_deg < 0:
+                raise ValueError("Flat-field polynomial degree must be >= 0.")
+
+            ff_energy_eV, ff_intensity, detected_unit, energy_col, roi2_col = (
+                parse_spec_flatfield_scan(self.spec_file_path, ff_scan)
+            )
+
+            e_dense = np.linspace(ff_energy_eV.min(), ff_energy_eV.max(), 400)
+            ff_smooth = evaluate_flatfield_profile(
+                target_energy_eV=e_dense,
+                ff_energy_eV=ff_energy_eV,
+                ff_intensity=ff_intensity,
+                poly_degree=ff_poly_deg,
+            )
+        except Exception as error:
+            messagebox.showerror("Flat-Field Load Error", str(error))
+            return False
+
+        self.flatfield_scan_number = ff_scan
+        self.ff_energy_eV = ff_energy_eV
+        self.ff_intensity = ff_intensity
+        self.use_flatfield_var.set(True)
+
+        mode_str = f"poly deg {ff_poly_deg}" if ff_poly_deg > 0 else "raw interp"
+        self.ff_var.set(
+            f"Flat-field: SPEC #{ff_scan} ({mode_str}, "
+            f"{ff_energy_eV.min():.1f}–{ff_energy_eV.max():.1f} eV)"
+        )
+
+        self.log("=" * 68)
+        self.log(f"Flat-field loaded from SPEC scan #{ff_scan} ({energy_col} vs. {roi2_col})")
+        self.log(f"Points: {len(ff_energy_eV)} | Unit: {detected_unit} | Mode: {mode_str}")
+        self.log(f"Energy range: {ff_energy_eV.min():.2f} to {ff_energy_eV.max():.2f} eV")
+        self.log(f"Intensity ({roi2_col}) range: {ff_intensity.min():.4g} to {ff_intensity.max():.4g}")
+
+        if show_plot:
+            self.fig.clear()
+            self.ax = self.fig.add_subplot(111)
+            self.ax.plot(
+                ff_energy_eV,
+                ff_intensity,
+                "o",
+                markersize=4,
+                color="tab:gray",
+                alpha=0.75,
+                label=f"Raw {roi2_col} (SPEC #{ff_scan})",
+            )
+            fit_label = (
+                f"Polynomial fit (deg {ff_poly_deg})"
+                if ff_poly_deg > 0
+                else "Linear interpolation"
+            )
+            self.ax.plot(
+                e_dense,
+                ff_smooth,
+                "-",
+                color="darkorange",
+                linewidth=2.0,
+                label=fit_label,
+            )
+            self.ax.set_title(f"1D Flat-Field Profile (SPEC Scan #{ff_scan})")
+            self.ax.set_xlabel("Emission Energy (eV)")
+            self.ax.set_ylabel(f"Flat-Field Intensity ({roi2_col})")
+            self.ax.legend()
+            self.ax.grid(True, alpha=0.3)
+            self.fig.tight_layout()
+            self.canvas.draw()
+
+        return True
+
+    def _load_and_calibrate_reference_tiff(self):
+        """Open file dialog to choose a reference TIFF, cache it, and run curvature fit."""
+        initial_dir = (
+            os.path.dirname(self.ref_tiff_path)
+            if self.ref_tiff_path
+            else self.tiff_folder_path
+        )
         path = filedialog.askopenfilename(
             title="Select Reference TIFF Image for Curvature Calibration",
             initialdir=initial_dir,
@@ -983,7 +1294,28 @@ class Hamos2DMapGUI:
 
         try:
             ref_image = load_tiff(path)
+        except Exception as error:
+            messagebox.showerror("Reference TIFF Read Error", str(error))
+            return
 
+        self.ref_tiff_path = path
+        self.ref_image = ref_image
+        self._run_curvature_fit()
+
+    def _refit_reference_tiff(self):
+        """Refit curvature using the already-loaded reference TIFF and current GUI parameters."""
+        if self.ref_image is None or self.ref_tiff_path is None:
+            messagebox.showwarning(
+                "No Reference TIFF",
+                "Load a reference TIFF first using '3a. Load Ref TIFF & Fit'.",
+            )
+            return
+
+        self._run_curvature_fit()
+
+    def _run_curvature_fit(self):
+        """Fit iso-energy curvature on `self.ref_image` using current GUI parameters."""
+        try:
             roi_low = self.get_int("Non-dispersive ROI low pixel (x)")
             roi_high = self.get_int("Non-dispersive ROI high pixel (x)")
             bad_roi_low = self.get_optional_int("Exclude bad pixel low (x)")
@@ -995,7 +1327,7 @@ class Hamos2DMapGUI:
             poly_degree = self.get_int("Curve polynomial degree (1 or 2)")
 
             dy_per_col, poly_coeffs, x_centers, y_peaks, x_ref = calibrate_dispersion_curve(
-                ref_image=ref_image,
+                ref_image=self.ref_image,
                 roi_low=roi_low,
                 roi_high=roi_high,
                 bad_roi_low=bad_roi_low,
@@ -1010,7 +1342,6 @@ class Hamos2DMapGUI:
             messagebox.showerror("Curvature Calibration Error", str(error))
             return
 
-        self.ref_tiff_path = path
         self.dy_per_col = dy_per_col
         self.poly_coeffs = poly_coeffs
         self.x_ref_curve = x_ref
@@ -1018,11 +1349,11 @@ class Hamos2DMapGUI:
 
         max_shift = np.max(np.abs(dy_per_col[roi_low:roi_high + 1]))
         self.curve_var.set(
-            f"Calibrated: {os.path.basename(path)} (max |dy| = {max_shift:.2f} px)"
+            f"Calibrated: {os.path.basename(self.ref_tiff_path)} (max |dy| = {max_shift:.2f} px)"
         )
 
         self.log("=" * 68)
-        self.log(f"Curvature calibrated from: {os.path.basename(path)}")
+        self.log(f"Curvature calibrated from: {os.path.basename(self.ref_tiff_path)}")
         self.log(f"Polynomial coeffs (deg {poly_degree}): {np.array2string(poly_coeffs, precision=6)}")
         self.log(f"Reference x0 = {x_ref:.1f}, y(x0) = {np.polyval(poly_coeffs, x_ref):.2f} px")
         self.log(f"Max vertical shift across ROI [{roi_low}, {roi_high}]: {max_shift:.2f} pixels")
@@ -1031,16 +1362,16 @@ class Hamos2DMapGUI:
         if bad_roi_low is not None and bad_roi_high is not None and bad_roi_low <= bad_roi_high:
             valid_x = valid_x[(valid_x < bad_roi_low) | (valid_x > bad_roi_high)]
 
-        raw_1d = sum_columns_with_curvature_correction(ref_image, valid_x, dy_per_col=None)
-        corr_1d = sum_columns_with_curvature_correction(ref_image, valid_x, dy_per_col=dy_per_col)
+        raw_1d = sum_columns_with_curvature_correction(self.ref_image, valid_x, dy_per_col=None)
+        corr_1d = sum_columns_with_curvature_correction(self.ref_image, valid_x, dy_per_col=dy_per_col)
 
         self.fig.clear()
         ax1 = self.fig.add_subplot(121)
         ax2 = self.fig.add_subplot(122)
 
-        pos = ref_image[ref_image > 0]
+        pos = self.ref_image[self.ref_image > 0]
         vmax = np.percentile(pos, 99.0) if pos.size > 0 else 1.0
-        ax1.imshow(ref_image, cmap="gray", origin="upper", vmin=0, vmax=vmax, aspect="auto")
+        ax1.imshow(self.ref_image, cmap="gray", origin="upper", vmin=0, vmax=vmax, aspect="auto")
 
         x_plot = np.linspace(roi_low, roi_high, 200)
         y_plot = np.polyval(poly_coeffs, x_plot)
@@ -1054,15 +1385,15 @@ class Hamos2DMapGUI:
         if bad_roi_low is not None and bad_roi_high is not None and bad_roi_low <= bad_roi_high:
             ax1.axvspan(bad_roi_low, bad_roi_high, color="red", alpha=0.25, label="Excluded bad x")
 
-        ax1.set_title(f"Reference TIFF: {os.path.basename(path)}")
+        ax1.set_title(f"Reference TIFF: {os.path.basename(self.ref_tiff_path)}")
         ax1.set_xlabel("x pixel (non-dispersive)")
         ax1.set_ylabel("y pixel (dispersive)")
         ax1.legend(loc="lower right", fontsize=8)
 
-        y_axis = np.arange(ref_image.shape[0])
+        y_axis = np.arange(self.ref_image.shape[0])
         ax2.plot(y_axis, raw_1d, label="Uncorrected sum over x", color="tab:gray", alpha=0.8)
         ax2.plot(y_axis, corr_1d, label="Curvature-corrected sum", color="tab:red", linewidth=1.8)
-        ax2.set_xlim(max(0, fit_y_low - 30), min(ref_image.shape[0] - 1, fit_y_high + 30))
+        ax2.set_xlim(max(0, fit_y_low - 30), min(self.ref_image.shape[0] - 1, fit_y_high + 30))
         ax2.set_title("1D Emission Line (Before vs. After Straightening)")
         ax2.set_xlabel("Dispersive y pixel")
         ax2.set_ylabel("Summed Counts")
@@ -1129,6 +1460,8 @@ class Hamos2DMapGUI:
 
         try:
             scan_number = self.get_int("Scan number")
+            ff_scan_input = self.get_optional_int("Flat-field SPEC scan number")
+            ff_poly_deg = self.get_int("Flat-field poly degree (0=raw interp)")
 
             Eb_keV = self.get_float("Eb (keV)")
             Pr_pixel = self.get_float("Reference pixel Pr (dispersive y)")
@@ -1153,8 +1486,16 @@ class Hamos2DMapGUI:
             messagebox.showerror("Input Error", str(error))
             return
 
+        # Auto-load or reload flat-field scan if checkbox is on and scan number changed
+        if self.use_flatfield_var.get() and ff_scan_input is not None:
+            if self.ff_energy_eV is None or self.flatfield_scan_number != ff_scan_input:
+                if not self._load_flatfield_from_spec(show_plot=False):
+                    return
+
         apply_curve = self.use_curve_var.get() and (self.dy_per_col is not None)
         active_dy = self.dy_per_col if apply_curve else None
+
+        apply_ff = self.use_flatfield_var.get() and (self.ff_energy_eV is not None)
 
         self.log("=" * 68)
         self.log(f"Generating von Hamos RXES map for SPEC scan #{scan_number}")
@@ -1167,6 +1508,14 @@ class Hamos2DMapGUI:
             )
         else:
             self.log("Curvature correction: OFF (straight summation)")
+
+        if apply_ff:
+            mode_str = f"poly deg {ff_poly_deg}" if ff_poly_deg > 0 else "raw linear interp"
+            self.log(
+                f"Applying 1D flat-field correction from SPEC scan #{self.flatfield_scan_number} ({mode_str})"
+            )
+        else:
+            self.log("Flat-field correction: OFF")
 
         try:
             incident_energy, i2_values, header = parse_spec_scan(
@@ -1263,6 +1612,24 @@ class Hamos2DMapGUI:
         emission_energy_eV = emission_energy_eV[emission_order]
         hamos_map = hamos_map[:, emission_order]
 
+        # Apply 1D flat-field correction along the emission energy axis
+        if apply_ff:
+            try:
+                hamos_map, ff_norm = apply_flatfield_correction(
+                    hamos_map=hamos_map,
+                    emission_axis_eV=emission_energy_eV,
+                    ff_energy_eV=self.ff_energy_eV,
+                    ff_intensity=self.ff_intensity,
+                    poly_degree=ff_poly_deg,
+                )
+                self.log(
+                    f"Flat-field applied (normalized factor range: "
+                    f"{ff_norm.min():.3f} to {ff_norm.max():.3f})"
+                )
+            except Exception as error:
+                messagebox.showerror("Flat-Field Correction Error", str(error))
+                return
+
         self.hamos_map = hamos_map
         self.incident_axis_eV = incident_energy_eV
         self.emission_axis_eV = emission_energy_eV
@@ -1282,6 +1649,9 @@ class Hamos2DMapGUI:
             "normalization": "pseudo-CPS: (counts / i2 / second) * mean_i2",
             "curvature_corrected": bool(apply_curve),
             "reference_tiff": self.ref_tiff_path if apply_curve else None,
+            "flatfield_corrected": bool(apply_ff),
+            "flatfield_scan_number": int(self.flatfield_scan_number) if apply_ff else None,
+            "flatfield_poly_degree": int(ff_poly_deg) if apply_ff else None,
             "map_shape": list(hamos_map.shape),
         }
 
@@ -1369,8 +1739,16 @@ class Hamos2DMapGUI:
         else:
             self.ax.set_ylim(y_axis_centers.min(), y_axis_centers.max())
 
-        curve_suffix = " [Curvature Corrected]" if (self.metadata and self.metadata.get("curvature_corrected")) else ""
-        self.ax.set_title(f"von Hamos RXES Map{title_prefix}{curve_suffix}")
+        tags = []
+        if self.metadata and self.metadata.get("curvature_corrected"):
+            tags.append("Curvature Corrected")
+        if self.metadata and self.metadata.get("flatfield_corrected"):
+            deg = self.metadata.get("flatfield_poly_degree")
+            deg_str = f"deg {deg}" if deg and deg > 0 else "raw"
+            tags.append(f"Flat-Field #{self.metadata.get('flatfield_scan_number')} ({deg_str})")
+        tag_suffix = f" [{' | '.join(tags)}]" if tags else ""
+
+        self.ax.set_title(f"von Hamos RXES Map{title_prefix}{tag_suffix}")
         self.ax.set_xlabel("Incident Energy (eV)")
         self.ax.set_ylabel(y_label)
 
