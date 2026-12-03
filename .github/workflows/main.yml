@@ -28,10 +28,10 @@ jobs:
         pip install pyinstaller numpy matplotlib pillow
 
     - name: Build with PyInstaller
-      run: pyinstaller --onefile --windowed --hidden-import PIL._tkinter_finder hamosv3.py
+      run: pyinstaller --onefile --windowed --hidden-import PIL._tkinter_finder binning1.py
 
     - name: Upload the Executable
       uses: actions/upload-artifact@v4
       with:
-        name: hamosv3-linux-executable
+        name: binning1-linux
         path: dist/*
