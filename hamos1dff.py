@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-von Hamos 2D RXES Map Generator
-(Curvature Correction, Constant & Substrate 2D Background Subtraction, SPEC Flat-Field & Energy Transfer)
-=========================================================================================================
+von Hamos 2D RXES Map Generator (with Curvature Correction, SPEC Flat-Field & Energy Transfer)
+==============================================================================================
 
-Processing order:
-    1. Load SPEC scan (KohzuE and i2) + Lambda TIFFs
-    2. Optional 2D sagittal Bragg curvature ("smile") correction & x-summation
-       (reference TIFF is cached in memory for quick refitting)
-    3. Normalization to pseudo-CPS: (counts / i2 / count_time) * mean_i2
-    4. Default constant background subtraction (defaults to "auto" = post-curvature 2D min)
-    5. Optional 2D substrate scan subtraction (scaled by reduction factor)
-    6. Optional 1D SPEC flat-field efficiency correction (KohzuE vs. roi2, with optional polynomial fit)
+Creates a 2D incident-energy versus emission-energy or energy-transfer map from:
+
+    1. One SPEC scan (with KohzuE and i2 columns)
+    2. One Lambda TIFF image at each SPEC scan point
+    3. Optional Reference TIFF image to calibrate and straighten the
+       2D sagittal Bragg curvature ("smile") along the x-axis before
+       summing over x (remembered in memory for quick refitting).
+    4. Optional SPEC scan for 1D Flat-Field calibration (KohzuE vs. roi2)
+       with optional polynomial smoothing to correct for non-uniform
+       analyzer efficiency along the emission axis.
 """
 
 import os
@@ -62,7 +63,7 @@ def axis_edges(centers):
 def parse_spec_flatfield_scan(spec_filepath, scan_number):
     """
     Read a 1D flat-field scan from a SPEC file.
-    Uses 'KohzuE' as emission energy and 'roi2' as intensity.
+    Uses 'KohzuE' as emission energy and 'roi2 / i2' as normalized intensity.
     Auto-detects keV vs. eV.
     """
     if not os.path.isfile(spec_filepath):
@@ -117,8 +118,14 @@ def parse_spec_flatfield_scan(spec_filepath, scan_number):
             f"Flat-field SPEC scan #{scan_number} does not contain an 'roi2' column."
         )
 
+    if "i2" not in lower_map:
+        raise ValueError(
+            f"Flat-field SPEC scan #{scan_number} does not contain an 'i2' column."
+        )
+
     energy_index, energy_col = lower_map["kohzue"]
     roi2_index, roi2_col = lower_map["roi2"]
+    i2_index, i2_col = lower_map["i2"]
 
     energies = []
     intensities = []
@@ -129,18 +136,26 @@ def parse_spec_flatfield_scan(spec_filepath, scan_number):
             continue
 
         fields = line.split()
-        if len(fields) <= max(energy_index, roi2_index):
+        if len(fields) <= max(energy_index, roi2_index, i2_index):
             continue
 
         try:
             e_val = float(fields[energy_index])
             i_val = float(fields[roi2_index])
+            i2_val = float(fields[i2_index])
         except ValueError:
             continue
 
-        if np.isfinite(e_val) and np.isfinite(i_val):
-            energies.append(e_val)
-            intensities.append(i_val)
+        if not (np.isfinite(e_val) and np.isfinite(i_val) and np.isfinite(i2_val)):
+            continue
+
+        if i2_val <= 0:
+            raise ValueError(
+                f"Invalid i2 value ({i2_val}) in flat-field SPEC scan #{scan_number}."
+            )
+
+        energies.append(e_val)
+        intensities.append(i_val / i2_val)
 
     if len(energies) < 2:
         raise ValueError(
@@ -162,7 +177,7 @@ def parse_spec_flatfield_scan(spec_filepath, scan_number):
         energies_eV = energies
         detected_unit = "eV"
 
-    return energies_eV, intensities, detected_unit, energy_col, roi2_col
+    return energies_eV, intensities, detected_unit, energy_col, f"{roi2_col}/{i2_col}"
 
 
 def evaluate_flatfield_profile(target_energy_eV, ff_energy_eV, ff_intensity, poly_degree=3):
@@ -524,7 +539,7 @@ def sum_columns_with_curvature_correction(image, valid_x, dy_per_col=None):
 
 
 # =============================================================================
-# von Hamos emission-energy calibration & scan builder
+# von Hamos emission-energy calibration
 # =============================================================================
 
 def compute_emission_energy(
@@ -683,103 +698,6 @@ def process_hamos_image(
     return emission_energy_eV, normalized_spectrum, (pmin, pmax)
 
 
-def build_hamos_scan_map(
-    spec_file_path,
-    tiff_folder_path,
-    spec_basename,
-    scan_number,
-    incident_unit,
-    dispersive_axis,
-    roi_low,
-    roi_high,
-    bad_roi_low,
-    bad_roi_high,
-    Eb_keV,
-    Eref_keV,
-    Pr_pixel,
-    Ps_mm,
-    RC_mm,
-    Ds_mm,
-    count_time,
-    dy_per_col=None,
-    reference_mean_i2=None,
-):
-    """Build a curvature-corrected, i2/time-normalized 2D RXES map for one SPEC scan."""
-    incident_energy, i2_values, header = parse_spec_scan(spec_file_path, scan_number)
-
-    if incident_unit.strip().lower() == "ev":
-        incident_energy_eV = incident_energy * 1000.0
-    else:
-        incident_energy_eV = incident_energy.copy()
-
-    tiff_files = find_tiff_files_for_scan(tiff_folder_path, spec_basename, scan_number)
-
-    if len(tiff_files) != len(incident_energy_eV):
-        raise ValueError(
-            f"SPEC scan #{scan_number} has {len(incident_energy_eV)} points, "
-            f"but TIFF folder has {len(tiff_files)} files."
-        )
-
-    # Use SPEC #T count time for substrate scan if present, or fallback to passed count_time
-    effective_count_time = count_time
-    if reference_mean_i2 is not None and header.get("count_time_spec"):
-        if header["count_time_spec"] > 0:
-            effective_count_time = float(header["count_time_spec"])
-
-    mean_i2 = float(reference_mean_i2) if reference_mean_i2 is not None else float(np.mean(i2_values))
-
-    spectra = []
-    emission_energy_eV = None
-    expected_shape = None
-
-    for point_index, tiff_path in enumerate(tiff_files):
-        image = load_tiff(tiff_path)
-
-        if expected_shape is None:
-            expected_shape = image.shape
-        elif image.shape != expected_shape:
-            raise ValueError(f"TIFF shape changed between files in scan #{scan_number}.")
-
-        this_emission_axis, normalized_spectrum, _ = process_hamos_image(
-            image=image,
-            i2_value=i2_values[point_index],
-            mean_i2=mean_i2,
-            dispersive_axis=dispersive_axis,
-            roi_low=roi_low,
-            roi_high=roi_high,
-            bad_roi_low=bad_roi_low,
-            bad_roi_high=bad_roi_high,
-            Eb_keV=Eb_keV,
-            Eref_keV=Eref_keV,
-            Pr_pixel=Pr_pixel,
-            Ps_mm=Ps_mm,
-            RC_mm=RC_mm,
-            Ds_mm=Ds_mm,
-            count_time=effective_count_time,
-            dy_per_col=dy_per_col,
-        )
-
-        if emission_energy_eV is None:
-            emission_energy_eV = this_emission_axis
-        elif not np.allclose(emission_energy_eV, this_emission_axis):
-            raise ValueError(f"Emission energy axis changed in scan #{scan_number}.")
-
-        spectra.append(normalized_spectrum)
-
-    hamos_map = np.vstack(spectra)
-
-    incident_order = np.argsort(incident_energy_eV)
-    incident_energy_eV = incident_energy_eV[incident_order]
-    i2_values = i2_values[incident_order]
-    hamos_map = hamos_map[incident_order, :]
-
-    emission_order = np.argsort(emission_energy_eV)
-    emission_energy_eV = emission_energy_eV[emission_order]
-    hamos_map = hamos_map[:, emission_order]
-
-    return hamos_map, incident_energy_eV, emission_energy_eV, i2_values, mean_i2, effective_count_time
-
-
 # =============================================================================
 # GUI
 # =============================================================================
@@ -788,9 +706,9 @@ class Hamos2DMapGUI:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("von Hamos 2D RXES Map Generator (Curvature, Background, Flat-Field & Energy Transfer)")
-        self.root.geometry("1440x860")
-        self.root.minsize(1000, 650)
+        self.root.title("von Hamos 2D RXES Map Generator (Curvature, Flat-Field & Energy Transfer)")
+        self.root.geometry("1550x1060")
+        self.root.minsize(1200, 860)
 
         self.spec_file_path = None
         self.spec_basename = None
@@ -820,56 +738,8 @@ class Hamos2DMapGUI:
         self._build_plot()
 
     def _build_controls(self):
-        # Outer container holding the scrollable canvas + vertical scrollbar
-        ctrl_container = ttk.Frame(self.root)
-        ctrl_container.grid(row=0, column=0, sticky="ns")
-        ctrl_container.rowconfigure(0, weight=1)
-        ctrl_container.columnconfigure(0, weight=1)
-
-        ctrl_canvas = tk.Canvas(ctrl_container, highlightthickness=0)
-        ctrl_canvas.grid(row=0, column=0, sticky="ns")
-
-        v_scroll = ttk.Scrollbar(
-            ctrl_container,
-            orient="vertical",
-            command=ctrl_canvas.yview,
-        )
-        v_scroll.grid(row=0, column=1, sticky="ns")
-        ctrl_canvas.configure(yscrollcommand=v_scroll.set)
-
-        ctrl = ttk.Frame(ctrl_canvas, padding=10)
-        ctrl_canvas.create_window((0, 0), window=ctrl, anchor="nw")
-
-        def _on_frame_configure(event):
-            ctrl_canvas.configure(
-                scrollregion=ctrl_canvas.bbox("all"),
-                width=ctrl.winfo_reqwidth(),
-            )
-
-        ctrl.bind("<Configure>", _on_frame_configure)
-
-        def _on_mousewheel(event):
-            if event.num == 4:
-                ctrl_canvas.yview_scroll(-1, "units")
-            elif event.num == 5:
-                ctrl_canvas.yview_scroll(1, "units")
-            elif abs(event.delta) >= 120:
-                ctrl_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-            else:
-                ctrl_canvas.yview_scroll(int(-1 * event.delta), "units")
-
-        def _bind_wheel(event):
-            ctrl_canvas.bind_all("<MouseWheel>", _on_mousewheel)
-            ctrl_canvas.bind_all("<Button-4>", _on_mousewheel)
-            ctrl_canvas.bind_all("<Button-5>", _on_mousewheel)
-
-        def _unbind_wheel(event):
-            ctrl_canvas.unbind_all("<MouseWheel>")
-            ctrl_canvas.unbind_all("<Button-4>")
-            ctrl_canvas.unbind_all("<Button-5>")
-
-        ctrl_container.bind("<Enter>", _bind_wheel)
-        ctrl_container.bind("<Leave>", _unbind_wheel)
+        ctrl = ttk.Frame(self.root, padding=10)
+        ctrl.grid(row=0, column=0, sticky="ns")
 
         ctrl.columnconfigure(0, weight=0)
         ctrl.columnconfigure(1, weight=1)
@@ -877,27 +747,24 @@ class Hamos2DMapGUI:
         self.entries = {}
 
         params = [
-            ("Scan number", "11"),
-            ("Flat-field SPEC scan number", "8"),
+            ("Scan number", "23"),
+            ("Flat-field SPEC scan number", ""),
             ("Flat-field poly degree (0=raw interp)", "3"),
-            ("Constant background (pseudo-CPS)", "auto"),
-            ("Substrate SPEC scan number", ""),
-            ("Substrate reduction factor", "0.5"),
-            ("Eb (keV)", "8.2"),
-            ("Reference pixel Pr (dispersive y)", "132"),
-            ("Reference emission energy Eref (keV)", "8.261"),
-            ("Pixel size Ps (mm/pixel)", "0.055"),
-            ("Source-analyzer distance RC (mm)", "230.0"),
-            ("Analyzer width Ds (mm, 0=full axis)", "5"),
-            ("Non-dispersive ROI low pixel (x)", "30"),
+            ("Eb (keV)", "9.685"),
+            ("Reference pixel Pr (dispersive y)", "152"),
+            ("Reference emission energy Eref (keV)", "9.685"),
+            ("Pixel size Ps (mm/pixel)", "0.024013"),
+            ("Source-analyzer distance RC (mm)", "2000.0"),
+            ("Analyzer width Ds (mm, 0=full axis)", "1.3"),
+            ("Non-dispersive ROI low pixel (x)", "50"),
             ("Non-dispersive ROI high pixel (x)", "450"),
             ("Exclude bad pixel low (x)", "254"),
             ("Exclude bad pixel high (x)", "261"),
             ("Dispersive axis: 1=y (vert), 0=x (horiz)", "1"),
-            ("Counting time per image (s)", "1.0"),
-            ("Curve fit y low pixel", "50"),
-            ("Curve fit y high pixel", "205"),
-            ("Curve fit x bin width (pixels)", "4"),
+            ("Counting time per image (s)", "30.0"),
+            ("Curve fit y low pixel", "170"),
+            ("Curve fit y high pixel", "235"),
+            ("Curve fit x bin width (pixels)", "8"),
             ("Curve polynomial degree (1 or 2)", "2"),
         ]
 
@@ -928,25 +795,13 @@ class Hamos2DMapGUI:
             ctrl,
             text="Apply flat-crystal curvature correction",
             variable=self.use_curve_var,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(3, 0))
-
-        row += 1
-
-        self.use_const_bg_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            ctrl,
-            text="Apply constant background subtraction (pre-flat-field)",
-            variable=self.use_const_bg_var,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=0)
-
-        row += 1
-
-        self.use_sub_bg_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            ctrl,
-            text="Subtract substrate 2D scan (scaled by reduction factor)",
-            variable=self.use_sub_bg_var,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=0)
+        ).grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(4, 1),
+        )
 
         row += 1
 
@@ -955,13 +810,24 @@ class Hamos2DMapGUI:
             ctrl,
             text="Apply 1D flat-field efficiency correction",
             variable=self.use_flatfield_var,
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 2))
+        ).grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(1, 2),
+        )
 
         row += 1
 
         ttk.Label(ctrl, text="Plot type").grid(
-            row=row, column=0, sticky="w", padx=(0, 8), pady=1
+            row=row,
+            column=0,
+            sticky="w",
+            padx=(0, 8),
+            pady=2,
         )
+
         self.plot_type_var = tk.StringVar(value="Emission Energy")
         plot_type_cb = ttk.Combobox(
             ctrl,
@@ -970,58 +836,104 @@ class Hamos2DMapGUI:
             state="readonly",
             width=16,
         )
-        plot_type_cb.grid(row=row, column=1, sticky="ew", pady=1)
+        plot_type_cb.grid(row=row, column=1, sticky="ew", pady=2)
         plot_type_cb.bind("<<ComboboxSelected>>", lambda e: self._replot())
 
         row += 1
 
         ttk.Label(ctrl, text="Incident energy unit").grid(
-            row=row, column=0, sticky="w", padx=(0, 8), pady=1
+            row=row,
+            column=0,
+            sticky="w",
+            padx=(0, 8),
+            pady=2,
         )
+
         self.incident_unit_var = tk.StringVar(value="eV")
+
         ttk.Combobox(
             ctrl,
             textvariable=self.incident_unit_var,
             values=["keV", "eV"],
             state="readonly",
             width=16,
-        ).grid(row=row, column=1, sticky="ew", pady=1)
+        ).grid(
+            row=row,
+            column=1,
+            sticky="ew",
+            pady=2,
+        )
 
         row += 1
 
         ttk.Label(ctrl, text="Color scale").grid(
-            row=row, column=0, sticky="w", padx=(0, 8), pady=1
+            row=row,
+            column=0,
+            sticky="w",
+            padx=(0, 8),
+            pady=2,
         )
+
         self.scale_var = tk.StringVar(value="linear")
+
         ttk.Combobox(
             ctrl,
             textvariable=self.scale_var,
             values=["linear", "log"],
             state="readonly",
             width=16,
-        ).grid(row=row, column=1, sticky="ew", pady=1)
+        ).grid(
+            row=row,
+            column=1,
+            sticky="ew",
+            pady=2,
+        )
 
         row += 1
 
         ttk.Label(ctrl, text="Colormap").grid(
-            row=row, column=0, sticky="w", padx=(0, 8), pady=1
+            row=row,
+            column=0,
+            sticky="w",
+            padx=(0, 8),
+            pady=2,
         )
+
         self.cmap_var = tk.StringVar(value="viridis")
+
         ttk.Combobox(
             ctrl,
             textvariable=self.cmap_var,
-            values=["viridis", "inferno", "magma", "plasma", "hot", "jet", "Spectral"],
+            values=[
+                "viridis",
+                "inferno",
+                "magma",
+                "plasma",
+                "hot",
+                "jet",
+                "Spectral",
+            ],
             state="readonly",
             width=16,
-        ).grid(row=row, column=1, sticky="ew", pady=1)
+        ).grid(
+            row=row,
+            column=1,
+            sticky="ew",
+            pady=2,
+        )
 
         row += 1
 
         ttk.Label(ctrl, text="Color low / high percentile").grid(
-            row=row, column=0, sticky="w", padx=(0, 8), pady=1
+            row=row,
+            column=0,
+            sticky="w",
+            padx=(0, 8),
+            pady=2,
         )
+
         pct_frame = ttk.Frame(ctrl)
-        pct_frame.grid(row=row, column=1, sticky="ew", pady=1)
+        pct_frame.grid(row=row, column=1, sticky="ew", pady=2)
         pct_frame.columnconfigure(0, weight=1)
         pct_frame.columnconfigure(1, weight=1)
 
@@ -1042,79 +954,150 @@ class Hamos2DMapGUI:
         self.curve_var = tk.StringVar(value="Curvature calibration: none")
         self.ff_var = tk.StringVar(value="Flat-field SPEC scan: none")
 
-        ttk.Label(ctrl, textvariable=self.spec_var, foreground="darkgreen", wraplength=360).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(3, 0)
-        )
+        ttk.Label(
+            ctrl,
+            textvariable=self.spec_var,
+            foreground="darkgreen",
+            wraplength=360,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(4, 1))
+
         row += 1
-        ttk.Label(ctrl, textvariable=self.tiff_var, foreground="blue", wraplength=360).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=0
-        )
+
+        ttk.Label(
+            ctrl,
+            textvariable=self.tiff_var,
+            foreground="blue",
+            wraplength=360,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+
         row += 1
-        ttk.Label(ctrl, textvariable=self.curve_var, foreground="purple", wraplength=360).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=0
-        )
+
+        ttk.Label(
+            ctrl,
+            textvariable=self.curve_var,
+            foreground="purple",
+            wraplength=360,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+
         row += 1
-        ttk.Label(ctrl, textvariable=self.ff_var, foreground="darkorange", wraplength=360).grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=0
-        )
+
+        ttk.Label(
+            ctrl,
+            textvariable=self.ff_var,
+            foreground="darkorange",
+            wraplength=360,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=1)
+
         row += 1
 
         button_frame = ttk.Frame(ctrl)
-        button_frame.grid(row=row, column=0, columnspan=2, sticky="ew", pady=3)
+        button_frame.grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            pady=4,
+        )
+
         button_frame.columnconfigure(0, weight=1)
         button_frame.columnconfigure(1, weight=1)
 
-        ttk.Button(button_frame, text="1. Load SPEC File", command=self._load_spec).grid(
-            row=0, column=0, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="2. Load TIFF Folder", command=self._load_tiff).grid(
-            row=0, column=1, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="3a. Load Ref TIFF & Fit", command=self._load_and_calibrate_reference_tiff).grid(
-            row=1, column=0, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="Refit Curve (Same TIFF)", command=self._refit_reference_tiff).grid(
-            row=1, column=1, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="3b. Load / Fit Flat-Field", command=self._load_flatfield_from_spec).grid(
-            row=2, column=0, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="Auto-Fill from SPEC #XB", command=self._autofill_from_spec).grid(
-            row=2, column=1, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="4. Generate von Hamos RXES Map", command=self._generate).grid(
-            row=3, column=0, columnspan=2, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="Replot RXES Map", command=self._replot).grid(
-            row=4, column=0, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="Save Map Data", command=self._save_data).grid(
-            row=4, column=1, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="Save Figure", command=self._save_figure).grid(
-            row=5, column=0, sticky="ew", padx=2, pady=1
-        )
-        ttk.Button(button_frame, text="TIFF Diagnostics", command=self._diagnose_tiffs).grid(
-            row=5, column=1, sticky="ew", padx=2, pady=1
-        )
+        ttk.Button(
+            button_frame,
+            text="1. Load SPEC File",
+            command=self._load_spec,
+        ).grid(row=0, column=0, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="2. Load TIFF Folder",
+            command=self._load_tiff,
+        ).grid(row=0, column=1, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="3a. Load Ref TIFF & Fit",
+            command=self._load_and_calibrate_reference_tiff,
+        ).grid(row=1, column=0, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="Refit Curve (Same TIFF)",
+            command=self._refit_reference_tiff,
+        ).grid(row=1, column=1, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="3b. Load / Fit Flat-Field",
+            command=self._load_flatfield_from_spec,
+        ).grid(row=2, column=0, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="Auto-Fill from SPEC #XB",
+            command=self._autofill_from_spec,
+        ).grid(row=2, column=1, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="4. Generate von Hamos RXES Map",
+            command=self._generate,
+        ).grid(row=3, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="Replot RXES Map",
+            command=self._replot,
+        ).grid(row=4, column=0, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="Save Map Data",
+            command=self._save_data,
+        ).grid(row=4, column=1, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="Save Figure",
+            command=self._save_figure,
+        ).grid(row=5, column=0, sticky="ew", padx=2, pady=2)
+
+        ttk.Button(
+            button_frame,
+            text="TIFF Diagnostics",
+            command=self._diagnose_tiffs,
+        ).grid(row=5, column=1, sticky="ew", padx=2, pady=2)
 
         row += 1
 
         ttk.Label(ctrl, text="Log").grid(
-            row=row, column=0, columnspan=2, sticky="w", pady=(2, 1)
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            pady=(4, 2),
         )
+
         row += 1
 
-        log_frame = ttk.Frame(ctrl)
-        log_frame.grid(row=row, column=0, columnspan=2, sticky="ew")
-        log_frame.columnconfigure(0, weight=1)
+        self.logbox = tk.Text(ctrl, width=48, height=7)
+        self.logbox.grid(
+            row=row,
+            column=0,
+            columnspan=2,
+            sticky="nsew",
+        )
 
-        self.logbox = tk.Text(log_frame, width=48, height=8)
-        self.logbox.grid(row=0, column=0, sticky="ew")
+        scrollbar = ttk.Scrollbar(
+            ctrl,
+            orient="vertical",
+            command=self.logbox.yview,
+        )
 
-        log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=self.logbox.yview)
-        log_scroll.grid(row=0, column=1, sticky="ns")
-        self.logbox.configure(yscrollcommand=log_scroll.set)
+        scrollbar.grid(row=row, column=2, sticky="ns")
+
+        self.logbox.configure(yscrollcommand=scrollbar.set)
+        ctrl.rowconfigure(row, weight=1)
 
     def _build_plot(self):
         plot_frame = ttk.Frame(self.root, padding=10)
@@ -1126,6 +1109,7 @@ class Hamos2DMapGUI:
 
         canvas_frame = ttk.Frame(plot_frame)
         canvas_frame.grid(row=0, column=0, sticky="nsew")
+
         canvas_frame.rowconfigure(0, weight=1)
         canvas_frame.columnconfigure(0, weight=1)
 
@@ -1173,14 +1157,21 @@ class Hamos2DMapGUI:
     def _load_spec(self):
         path = filedialog.askopenfilename(
             title="Select SPEC Data File",
-            filetypes=[("SPEC data files", "*.dat *.spec *"), ("All files", "*")],
+            filetypes=[
+                ("SPEC data files", "*.dat *.spec *"),
+                ("All files", "*"),
+            ],
         )
+
         if not path:
             return
 
         self.spec_file_path = path
         self.spec_basename = os.path.splitext(os.path.basename(path))[0]
-        self.spec_var.set(f"SPEC file: {os.path.basename(path)} (Basename: {self.spec_basename})")
+
+        self.spec_var.set(
+            f"SPEC file: {os.path.basename(path)} (Basename: {self.spec_basename})"
+        )
 
         self.log("=" * 68)
         self.log(f"SPEC file loaded: {path}")
@@ -1195,19 +1186,23 @@ class Hamos2DMapGUI:
             if self.tiff_folder_path
             else (os.path.dirname(self.spec_file_path) if self.spec_file_path else None)
         )
+
         folder = filedialog.askdirectory(
             title="Select Lambda TIFF Folder",
             initialdir=initial_directory,
         )
+
         if not folder:
             return
 
         self.tiff_folder_path = folder
+
         n_tiff = len([
             filename
             for filename in os.listdir(folder)
             if filename.lower().endswith((".tif", ".tiff"))
         ])
+
         self.tiff_var.set(f"TIFF folder: {folder} ({n_tiff} TIFFs)")
         self.log(f"TIFF folder loaded: {folder} ({n_tiff} files)")
 
@@ -1302,8 +1297,12 @@ class Hamos2DMapGUI:
         path = filedialog.askopenfilename(
             title="Select Reference TIFF Image for Curvature Calibration",
             initialdir=initial_dir,
-            filetypes=[("TIFF images", "*.tif *.tiff"), ("All files", "*")],
+            filetypes=[
+                ("TIFF images", "*.tif *.tiff"),
+                ("All files", "*"),
+            ],
         )
+
         if not path:
             return
 
@@ -1325,6 +1324,7 @@ class Hamos2DMapGUI:
                 "Load a reference TIFF first using '3a. Load Ref TIFF & Fit'.",
             )
             return
+
         self._run_curvature_fit()
 
     def _run_curvature_fit(self):
@@ -1351,6 +1351,7 @@ class Hamos2DMapGUI:
                 x_bin_size=x_bin_size,
                 poly_degree=poly_degree,
             )
+
         except Exception as error:
             messagebox.showerror("Curvature Calibration Error", str(error))
             return
@@ -1476,17 +1477,6 @@ class Hamos2DMapGUI:
             ff_scan_input = self.get_optional_int("Flat-field SPEC scan number")
             ff_poly_deg = self.get_int("Flat-field poly degree (0=raw interp)")
 
-            const_bg_text = self.entries["Constant background (pseudo-CPS)"].get().strip().lower()
-            if const_bg_text in ("", "auto"):
-                auto_const_bg = True
-                const_bg = None
-            else:
-                auto_const_bg = False
-                const_bg = float(const_bg_text)
-
-            sub_scan_number = self.get_optional_int("Substrate SPEC scan number")
-            sub_reduction_factor = self.get_float("Substrate reduction factor")
-
             Eb_keV = self.get_float("Eb (keV)")
             Pr_pixel = self.get_float("Reference pixel Pr (dispersive y)")
             Eref_keV = self.get_float("Reference emission energy Eref (keV)")
@@ -1519,17 +1509,7 @@ class Hamos2DMapGUI:
         apply_curve = self.use_curve_var.get() and (self.dy_per_col is not None)
         active_dy = self.dy_per_col if apply_curve else None
 
-        apply_sub_bg = self.use_sub_bg_var.get() and (sub_scan_number is not None)
         apply_ff = self.use_flatfield_var.get() and (self.ff_energy_eV is not None)
-
-        if self.use_sub_bg_var.get() and sub_scan_number is None:
-            messagebox.showerror(
-                "Substrate Scan Missing",
-                "Enter a Substrate SPEC scan number or uncheck 'Subtract substrate 2D scan'.",
-            )
-            return
-
-        incident_unit = self.incident_unit_var.get()
 
         self.log("=" * 68)
         self.log(f"Generating von Hamos RXES map for SPEC scan #{scan_number}")
@@ -1537,73 +1517,78 @@ class Hamos2DMapGUI:
             self.log(f"Excluding bad non-dispersive pixels: [{bad_roi_low}, {bad_roi_high}]")
         if apply_curve:
             self.log(
-                f"1. Curvature correction: ON ({os.path.basename(self.ref_tiff_path)})"
+                f"Applying flat-crystal curvature correction from: "
+                f"{os.path.basename(self.ref_tiff_path)}"
             )
         else:
-            self.log("1. Curvature correction: OFF (straight summation)")
+            self.log("Curvature correction: OFF (straight summation)")
 
-        # Step 1: Build sample 2D map (with curvature correction + i2/time normalization)
+        if apply_ff:
+            mode_str = f"poly deg {ff_poly_deg}" if ff_poly_deg > 0 else "raw linear interp"
+            self.log(
+                f"Applying 1D flat-field correction from SPEC scan #{self.flatfield_scan_number} ({mode_str})"
+            )
+        else:
+            self.log("Flat-field correction: OFF")
+
         try:
-            hamos_map, incident_energy_eV, emission_energy_eV, i2_values, mean_i2, _ = (
-                build_hamos_scan_map(
-                    spec_file_path=self.spec_file_path,
-                    tiff_folder_path=self.tiff_folder_path,
-                    spec_basename=self.spec_basename,
-                    scan_number=scan_number,
-                    incident_unit=incident_unit,
-                    dispersive_axis=dispersive_axis,
-                    roi_low=roi_low,
-                    roi_high=roi_high,
-                    bad_roi_low=bad_roi_low,
-                    bad_roi_high=bad_roi_high,
-                    Eb_keV=Eb_keV,
-                    Eref_keV=Eref_keV,
-                    Pr_pixel=Pr_pixel,
-                    Ps_mm=Ps_mm,
-                    RC_mm=RC_mm,
-                    Ds_mm=Ds_mm,
-                    count_time=count_time,
-                    dy_per_col=active_dy,
-                    reference_mean_i2=None,
-                )
+            incident_energy, i2_values, header = parse_spec_scan(
+                self.spec_file_path,
+                scan_number,
             )
         except Exception as error:
-            messagebox.showerror("Sample Scan Error", str(error))
+            messagebox.showerror("SPEC Read Error", str(error))
             return
 
-        self.log(f"Mean i2 across sample scan: {mean_i2:.4f} (used for pseudo-CPS scaling)")
-
-        map_min = float(np.min(hamos_map))
-        self.log(f"Post-curvature 2D map minimum: {map_min:.4g} pseudo-CPS")
-
-        # Step 2: Constant background subtraction (after curvature, before flat-field)
-        if self.use_const_bg_var.get():
-            if auto_const_bg:
-                const_bg = map_min
-                self.set_entry("Constant background (pseudo-CPS)", f"{const_bg:.4g}")
-                self.log(f"2. Constant background auto-set to 2D min: {const_bg:.4g} pseudo-CPS")
-
-            apply_const_bg = (const_bg != 0.0)
-            if apply_const_bg:
-                hamos_map = hamos_map - const_bg
-                if not auto_const_bg:
-                    self.log(f"2. Constant background subtracted: {const_bg:.4g} pseudo-CPS")
-            else:
-                self.log("2. Constant background subtraction: 0.0 (no change)")
+        incident_unit = self.incident_unit_var.get().strip().lower()
+        if incident_unit == "ev":
+            incident_energy_eV = incident_energy * 1000.0
         else:
-            apply_const_bg = False
-            const_bg = 0.0
-            self.log("2. Constant background subtraction: OFF")
+            incident_energy_eV = incident_energy.copy()
 
-        # Step 3: Optional 2D substrate scan subtraction (after curvature, before flat-field)
-        if apply_sub_bg:
+        try:
+            tiff_files = find_tiff_files_for_scan(
+                self.tiff_folder_path,
+                self.spec_basename,
+                scan_number,
+            )
+        except Exception as error:
+            messagebox.showerror("TIFF Search Error", str(error))
+            return
+
+        if len(tiff_files) != len(incident_energy_eV):
+            messagebox.showerror(
+                "Point Mismatch",
+                f"SPEC scan has {len(incident_energy_eV)} points, but TIFF folder has {len(tiff_files)} files.",
+            )
+            return
+
+        mean_i2 = float(np.mean(i2_values))
+        self.log(f"Mean i2 across scan: {mean_i2:.4f} (used for pseudo-CPS scaling)")
+
+        spectra = []
+        emission_energy_eV = None
+        expected_shape = None
+        disp_span = None
+
+        for point_index, tiff_path in enumerate(tiff_files):
             try:
-                sub_map, sub_Ei_eV, sub_Ef_eV, _, _, sub_ct = build_hamos_scan_map(
-                    spec_file_path=self.spec_file_path,
-                    tiff_folder_path=self.tiff_folder_path,
-                    spec_basename=self.spec_basename,
-                    scan_number=sub_scan_number,
-                    incident_unit=incident_unit,
+                image = load_tiff(tiff_path)
+            except Exception as error:
+                messagebox.showerror("TIFF Read Error", str(error))
+                return
+
+            if expected_shape is None:
+                expected_shape = image.shape
+            elif image.shape != expected_shape:
+                messagebox.showerror("Shape Mismatch", "TIFF shape changed between files.")
+                return
+
+            try:
+                this_emission_axis, normalized_spectrum, disp_span = process_hamos_image(
+                    image=image,
+                    i2_value=i2_values[point_index],
+                    mean_i2=mean_i2,
                     dispersive_axis=dispersive_axis,
                     roi_low=roi_low,
                     roi_high=roi_high,
@@ -1617,47 +1602,33 @@ class Hamos2DMapGUI:
                     Ds_mm=Ds_mm,
                     count_time=count_time,
                     dy_per_col=active_dy,
-                    reference_mean_i2=mean_i2,
-                )
-
-                if not np.allclose(sub_Ef_eV, emission_energy_eV):
-                    raise ValueError(
-                        "Substrate emission energy axis does not match sample emission energy axis."
-                    )
-
-                # Align substrate incident-energy axis onto sample incident-energy axis if needed
-                if len(sub_Ei_eV) == len(incident_energy_eV) and np.allclose(
-                    sub_Ei_eV, incident_energy_eV, atol=1e-3
-                ):
-                    sub_map_aligned = sub_map
-                else:
-                    sub_map_aligned = np.empty_like(hamos_map)
-                    for col_idx in range(hamos_map.shape[1]):
-                        sub_map_aligned[:, col_idx] = np.interp(
-                            incident_energy_eV,
-                            sub_Ei_eV,
-                            sub_map[:, col_idx],
-                        )
-                    self.log(
-                        f"   (Interpolated substrate scan #{sub_scan_number} incident energy axis "
-                        f"onto sample scan #{scan_number})"
-                    )
-
-                hamos_map = hamos_map - (sub_reduction_factor * sub_map_aligned)
-                self.log(
-                    f"3. Substrate 2D scan #{sub_scan_number} subtracted "
-                    f"(factor={sub_reduction_factor:.4g}, sub count_time={sub_ct:.3g} s)"
                 )
             except Exception as error:
-                messagebox.showerror("Substrate Subtraction Error", str(error))
+                messagebox.showerror("Processing Error", str(error))
                 return
-        else:
-            self.log("3. Substrate 2D scan subtraction: OFF")
 
-        # Step 4: Flat-field efficiency correction (after background subtraction)
+            if emission_energy_eV is None:
+                emission_energy_eV = this_emission_axis
+            elif not np.allclose(emission_energy_eV, this_emission_axis):
+                messagebox.showerror("Axis Error", "Emission energy axis changed.")
+                return
+
+            spectra.append(normalized_spectrum)
+
+        hamos_map = np.vstack(spectra)
+
+        incident_order = np.argsort(incident_energy_eV)
+        incident_energy_eV = incident_energy_eV[incident_order]
+        i2_values = i2_values[incident_order]
+        hamos_map = hamos_map[incident_order, :]
+
+        emission_order = np.argsort(emission_energy_eV)
+        emission_energy_eV = emission_energy_eV[emission_order]
+        hamos_map = hamos_map[:, emission_order]
+
+        # Apply 1D flat-field correction along the emission energy axis
         if apply_ff:
             try:
-                mode_str = f"poly deg {ff_poly_deg}" if ff_poly_deg > 0 else "raw linear interp"
                 hamos_map, ff_norm = apply_flatfield_correction(
                     hamos_map=hamos_map,
                     emission_axis_eV=emission_energy_eV,
@@ -1666,14 +1637,12 @@ class Hamos2DMapGUI:
                     poly_degree=ff_poly_deg,
                 )
                 self.log(
-                    f"4. Flat-field applied from SPEC #{self.flatfield_scan_number} ({mode_str}; "
-                    f"factor range {ff_norm.min():.3f} to {ff_norm.max():.3f})"
+                    f"Flat-field applied (normalized factor range: "
+                    f"{ff_norm.min():.3f} to {ff_norm.max():.3f})"
                 )
             except Exception as error:
                 messagebox.showerror("Flat-Field Correction Error", str(error))
                 return
-        else:
-            self.log("4. Flat-field correction: OFF")
 
         self.hamos_map = hamos_map
         self.incident_axis_eV = incident_energy_eV
@@ -1694,10 +1663,6 @@ class Hamos2DMapGUI:
             "normalization": "pseudo-CPS: (counts / i2 / second) * mean_i2",
             "curvature_corrected": bool(apply_curve),
             "reference_tiff": self.ref_tiff_path if apply_curve else None,
-            "constant_background_subtracted": float(const_bg) if apply_const_bg else 0.0,
-            "substrate_subtracted": bool(apply_sub_bg),
-            "substrate_scan_number": int(sub_scan_number) if apply_sub_bg else None,
-            "substrate_reduction_factor": float(sub_reduction_factor) if apply_sub_bg else None,
             "flatfield_corrected": bool(apply_ff),
             "flatfield_scan_number": int(self.flatfield_scan_number) if apply_ff else None,
             "flatfield_poly_degree": int(ff_poly_deg) if apply_ff else None,
@@ -1790,17 +1755,11 @@ class Hamos2DMapGUI:
 
         tags = []
         if self.metadata and self.metadata.get("curvature_corrected"):
-            tags.append("Curvature")
-        if self.metadata and self.metadata.get("constant_background_subtracted", 0.0) != 0.0:
-            tags.append(f"BG -{self.metadata['constant_background_subtracted']:.3g}")
-        if self.metadata and self.metadata.get("substrate_subtracted"):
-            tags.append(
-                f"Sub #{self.metadata['substrate_scan_number']} x{self.metadata['substrate_reduction_factor']:.2g}"
-            )
+            tags.append("Curvature Corrected")
         if self.metadata and self.metadata.get("flatfield_corrected"):
             deg = self.metadata.get("flatfield_poly_degree")
             deg_str = f"deg {deg}" if deg and deg > 0 else "raw"
-            tags.append(f"FF #{self.metadata.get('flatfield_scan_number')} ({deg_str})")
+            tags.append(f"Flat-Field #{self.metadata.get('flatfield_scan_number')} ({deg_str})")
         tag_suffix = f" [{' | '.join(tags)}]" if tags else ""
 
         self.ax.set_title(f"von Hamos RXES Map{title_prefix}{tag_suffix}")
