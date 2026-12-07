@@ -1,20 +1,35 @@
-
+#!/usr/bin/env python3
 """
 Sector 27 Perkin Elmer Detector - Chi / 2Theta Angle Mapper
 Reads images from EPICS detector PV (27idPE1) or TIFF files and maps
 pixel coordinates to Sector 27 Chi (x-axis) and 2Theta (y-axis) angles.
 """
 
+import os
 import sys
 import numpy as np
 from PIL import Image
-from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-                             QHBoxLayout, QPushButton, QLabel, QFileDialog,
-                             QGraphicsView, QGraphicsScene, QGroupBox,
-                             QLineEdit, QMessageBox, QSpinBox, QDoubleSpinBox,
-                             QCheckBox, QGraphicsLineItem)
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QPixmap, QImage, QPen, QColor
+
+try:
+    from PyQt5.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+        QPushButton, QLabel, QFileDialog, QGraphicsView, QGraphicsScene,
+        QGroupBox, QLineEdit, QMessageBox, QSpinBox, QDoubleSpinBox,
+        QCheckBox, QGraphicsLineItem
+    )
+    from PyQt5.QtCore import Qt, QTimer
+    from PyQt5.QtGui import QPixmap, QImage, QPen, QColor
+    QT_BACKEND = "PyQt5"
+except ImportError:
+    from PySide6.QtWidgets import (
+        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+        QPushButton, QLabel, QFileDialog, QGraphicsView, QGraphicsScene,
+        QGroupBox, QLineEdit, QMessageBox, QSpinBox, QDoubleSpinBox,
+        QCheckBox, QGraphicsLineItem
+    )
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QPixmap, QImage, QPen, QColor
+    QT_BACKEND = "PySide6"
 
 try:
     import epics
@@ -27,7 +42,7 @@ TTH_MOUNT_OFFSET = 44.4  # deg lower than 2theta
 
 
 class DiffractionImageView(QGraphicsView):
-    """QGraphicsView with wheel zoom, middle-click pan, and left-click coordinate picking"""
+    """QGraphicsView with wheel zoom, pan (Middle/Right/Shift+Left), and left-click picking"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -44,7 +59,10 @@ class DiffractionImageView(QGraphicsView):
         self.cal_markers = []
 
     def wheelEvent(self, event):
-        zoom = 1.15 if event.angleDelta().y() > 0 else (1 / 1.15)
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        zoom = 1.15 if delta > 0 else (1 / 1.15)
         new_zoom = self.zoom_factor * zoom
         if self.min_zoom <= new_zoom <= self.max_zoom:
             self.zoom_factor = new_zoom
@@ -78,6 +96,18 @@ class DiffractionImageView(QGraphicsView):
         self.cal_markers.clear()
 
     def mousePressEvent(self, event):
+        # Pan with Middle-click, Right-click, or Shift + Left-click (MacBook trackpad friendly)
+        is_pan = (
+            event.button() in (Qt.MiddleButton, Qt.RightButton)
+            or (event.button() == Qt.LeftButton and (event.modifiers() & Qt.ShiftModifier))
+        )
+        if is_pan:
+            self._panning = True
+            self._pan_start = event.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            return
+
         if event.button() == Qt.LeftButton and self.scene():
             pos = self.mapToScene(event.pos())
             rect = self.scene().sceneRect()
@@ -93,19 +123,12 @@ class DiffractionImageView(QGraphicsView):
                 else:
                     self.parent_window.update_coordinates(x, y)
 
-        if event.button() == Qt.MiddleButton:
-            self._panning = True
-            self._pan_start = event.pos()
-            self.setCursor(Qt.ClosedHandCursor)
-            event.accept()
-            return
-
         super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if event.button() == Qt.MiddleButton and self._panning:
+        if self._panning and event.button() in (Qt.MiddleButton, Qt.RightButton, Qt.LeftButton):
             self._panning = False
-            self.setCursor(Qt.ArrowCursor)
+            self.setCursor(Qt.CrossCursor if self.pick_cal_mode else Qt.ArrowCursor)
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -460,7 +483,7 @@ class Sector27AngleMapper(QMainWindow):
             return
         try:
             self.image_array = np.array(Image.open(file_name), dtype=np.float64)
-            self.file_label.setText(f"File: {file_name.split('/')[-1]}")
+            self.file_label.setText(f"File: {os.path.basename(file_name)}")
 
             img_min, img_max = int(self.image_array.min()), int(self.image_array.max())
             for spin, val in [(self.lower_spin, img_min), (self.upper_spin, img_max)]:
@@ -493,7 +516,10 @@ class Sector27AngleMapper(QMainWindow):
                 self.image_width = epics.caget(w_pv, timeout=3.0)
                 self.image_height = epics.caget(h_pv, timeout=3.0)
                 if self.image_width is None or self.image_height is None:
-                    QMessageBox.critical(self, "PV Error", f"Could not read dimensions from:\n{w_pv}\n{h_pv}")
+                    QMessageBox.critical(
+                        self, "PV Error",
+                        f"Could not read dimensions from:\n{w_pv}\n{h_pv}"
+                    )
                     return
 
             data = self.pv.get()
@@ -507,7 +533,7 @@ class Sector27AngleMapper(QMainWindow):
             QMessageBox.critical(self, "PV Error", f"Failed to read PV:\n{e}")
 
     def toggle_auto_update(self, state):
-        if state == Qt.Checked:
+        if state == Qt.Checked or state == Qt.Checked.value if hasattr(Qt.Checked, "value") else state == Qt.Checked:
             self.update_timer.start(1000)
         else:
             self.update_timer.stop()
@@ -539,10 +565,15 @@ class Sector27AngleMapper(QMainWindow):
 
 
 def main():
+    if QT_BACKEND == "PyQt5":
+        QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+        QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+
     app = QApplication(sys.argv)
     viewer = Sector27AngleMapper()
     viewer.show()
-    sys.exit(app.exec_())
+    exec_fn = getattr(app, "exec", app.exec_)
+    sys.exit(exec_fn())
 
 
 if __name__ == "__main__":
