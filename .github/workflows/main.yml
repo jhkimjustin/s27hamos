@@ -28,7 +28,7 @@ jobs:
         pip install pyinstaller numpy matplotlib pillow
 
     - name: Build with PyInstaller
-      run: pyinstaller --onefile --windowed --hidden-import PIL._tkinter_finder hamos1dff.py
+      run: pyinstaller --onefile --windowed --hidden-import PIL._tkinter_finder pediff.py
 
     - name: Upload the Executable
       uses: actions/upload-artifact@v4
