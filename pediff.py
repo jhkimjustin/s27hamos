@@ -1,4 +1,4 @@
-#!/APSshare/anaconda3/x86_64/bin/python3
+
 """
 Sector 27 Perkin Elmer Detector - Chi / 2Theta Angle Mapper
 Reads images from EPICS detector PV (27idPE1) or TIFF files and maps
